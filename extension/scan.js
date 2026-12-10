@@ -3,6 +3,16 @@
   if (globalThis.NetdiskSpace) return;
 
   const PAGE_SIZE = 100;
+  const WEB_PARAMS = { web: '1', channel: 'chunlei', app_id: '250528', clienttype: '0' };
+
+  const fileId = (value) => ((typeof value === 'string' && /^[1-9]\d*$/.test(value)) ||
+    (Number.isSafeInteger(value) && value > 0)) ? String(value) : null;
+  const parentPath = (path) => path.slice(0, path.lastIndexOf('/')) || '/';
+  const apiURL = (endpoint, params) => {
+    const url = new URL(endpoint, 'https://pan.baidu.com');
+    url.search = new URLSearchParams({ ...WEB_PARAMS, ...params });
+    return url;
+  };
   const compareNames = new Intl.Collator('zh-Hans', { numeric: true }).compare;
   const bySize = (a, b) => b.bytes - a.bytes || compareNames(a.name, b.name);
 
@@ -44,11 +54,7 @@
   }
 
   async function listPage(path, page, signal) {
-    const url = new URL('/api/list', 'https://pan.baidu.com');
-    url.search = new URLSearchParams({
-      dir: path, page, num: PAGE_SIZE, order: 'name', desc: 0, showempty: 0,
-      web: 1, channel: 'chunlei', app_id: 250528, clienttype: 0,
-    });
+    const url = apiURL('/api/list', { dir: path, page, num: PAGE_SIZE, order: 'name', desc: 0, showempty: 0 });
     let response;
     try {
       response = await fetch(url, {
@@ -125,7 +131,73 @@
         !Number.isSafeInteger(bytes) || bytes < 0) {
       throw new ListError('文件大小缺失或格式异常，已保留此前的统计。');
     }
-    return { path, name, folder: false, bytes };
+    return { path, name, folder: false, bytes, id: fileId(item.fs_id), parent: folder };
+  }
+
+  async function readDeleteResponse(url, body) {
+    const response = await fetch(url, {
+      method: body ? 'POST' : 'GET', body, credentials: 'same-origin',
+      cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(20000),
+    });
+    if (!response.ok) throw new Error(`百度网盘返回 HTTP ${response.status}。`);
+    const data = await response.json();
+    const code = String(data?.errno);
+    if (code === '-6') throw new Error('登录已失效，请重新登录百度网盘。');
+    if (code === '-19' || code === '132') throw new Error('百度网盘要求验证，请在网盘网页完成验证。');
+    if (code !== '0') throw new Error(`百度网盘返回错误（${data?.errno ?? '未知'}）。`);
+    return data;
+  }
+
+  async function deleteFile(item, { getPage = listPage, request = readDeleteResponse } = {}) {
+    if (item?.folder !== false || !fileId(item.id) || typeof item.path !== 'string' ||
+        !/^\/(?:[^/]+\/)*[^/]+$/.test(item.path) ||
+        item.path.split('/').some((part) => part === '.' || part === '..')) {
+      throw new Error('无法确认这是可删除的单个文件，请在百度网盘中检查。');
+    }
+    const parent = parentPath(item.path);
+    const tokenReply = await request(apiURL('/api/gettemplatevariable', { fields: '["bdstoken"]' }));
+    const token = tokenReply?.result?.bdstoken;
+    if (typeof token !== 'string' || !token) throw new Error('无法获取网盘操作凭证，请刷新网盘网页后重试。');
+
+    async function findEntry() {
+      const signal = AbortSignal.timeout(60000);
+      for (let page = 1; ; page++) {
+        const entries = await getPage(parent, page, signal);
+        const found = entries.find((entry) => entry?.path === item.path);
+        if (found || entries.length < PAGE_SIZE) return found;
+        await delay(180, signal);
+      }
+    }
+    const found = await findEntry();
+    if (String(found?.isdir) !== '0' || fileId(found?.fs_id) !== item.id || Number(found?.size) !== item.bytes) {
+      throw new Error('文件已变化、已不存在或同名项为文件夹，未执行删除。请重新扫描。');
+    }
+
+    let result;
+    try {
+      result = await request(apiURL('/api/filemanager', { opera: 'delete', async: '0', bdstoken: token }),
+        new URLSearchParams({
+          filelist: JSON.stringify([{ path: item.path, fs_id: found.fs_id }]),
+        }));
+    } catch (error) {
+      if (error instanceof TypeError || error instanceof SyntaxError || error?.name === 'TimeoutError') {
+        throw new Error('未收到删除结果，请先在网盘中核对文件状态。');
+      }
+      throw error;
+    }
+    const info = result?.info ?? result?.list;
+    const fileCode = info?.[0]?.errno ?? info?.[0]?.error_code;
+    if (fileCode != null && String(fileCode) !== '0') {
+      throw new Error(`百度网盘未删除该文件（${fileCode}）。`);
+    }
+    if (!result?.taskid && info?.length === 1 && String(fileCode) === '0') return;
+    if (result?.taskid) await delay(1200, AbortSignal.timeout(3000));
+    try {
+      if (!await findEntry()) return;
+    } catch {
+      // If the readback fails, keep the original statistics until the result is known.
+    }
+    throw new Error('百度网盘未确认该文件删除成功，请在网盘中核对文件状态。');
   }
 
   class SpaceScan {
@@ -140,6 +212,14 @@
       this.controller = null;
       this.getPage = getPage;
       this.requestInterval = requestInterval;
+    }
+
+    removeFile(item) {
+      if (this.controller || this.root.unfinished || item?.folder !== false ||
+          item.parent?.children.get(item.path) !== item) return false;
+      item.parent.children.delete(item.path);
+      updateTotals(item.parent, { bytes: -item.bytes, files: -1 });
+      return true;
     }
 
     stop() {
@@ -231,5 +311,5 @@
     }
   }
 
-  globalThis.NetdiskSpace = { SpaceScan, bySize, formatSize, normalizePath };
+  globalThis.NetdiskSpace = { SpaceScan, bySize, formatSize, normalizePath, parentPath, deleteFile };
 })();

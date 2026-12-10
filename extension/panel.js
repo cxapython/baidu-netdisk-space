@@ -5,7 +5,7 @@
     return;
   }
 
-  const { SpaceScan, formatSize, normalizePath, bySize } = globalThis.NetdiskSpace;
+  const { SpaceScan, formatSize, normalizePath, bySize, parentPath, deleteFile } = globalThis.NetdiskSpace;
   const host = document.createElement('div');
   const shadow = host.attachShadow({ mode: 'closed' });
   const styles = new CSSStyleSheet();
@@ -59,6 +59,7 @@
     .size { width: 130px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
     .share { width: 24%; }
     .path { color: #516773; font-size: 12px; overflow-wrap: anywhere; }
+    .delete { border: 0; padding: 3px 5px; background: transparent; color: #9b371d; white-space: nowrap; font-size: 12px; }
     .copy, .rowOpen { color: #45616d; white-space: nowrap; font-size: 12px; }
     .open { color: #125e54; font-size: 12px; white-space: nowrap; margin-left: auto; }
     .meter { width: 100%; display: block; height: 7px; margin-top: 3px; border-radius: 8px; overflow: hidden; background: #e8f0ee; }
@@ -119,6 +120,8 @@
   const palette = ['#14695c', '#3479ae', '#6e50a4', '#b07634', '#3e9899', '#b35e79', '#2c8392', '#71843d'];
   const number = new Intl.NumberFormat('zh-CN');
   let scan = null;
+  let deleting = false;
+  let deleteNotice = null;
   let current = null;
   let biggest = false;
   let limit = 100;
@@ -134,13 +137,14 @@
   dialog.addEventListener('close', () => scan?.stop());
   $('form').addEventListener('submit', (event) => {
     event.preventDefault();
-    if (scan?.controller) return;
+    if (scan?.controller || deleting) return;
     try {
       $('path').value = normalizePath($('path').value);
     } catch (error) {
       setStatus(error.message, true);
       return;
     }
+    deleteNotice = null;
     scan = new SpaceScan($('path').value);
     biggest = false;
     navigate(scan.root);
@@ -149,6 +153,7 @@
   });
   $('stop').onclick = () => scan?.stop();
   $('resume').onclick = () => {
+    if (deleting) return;
     scan?.run(scheduleDraw);
     draw();
   };
@@ -256,8 +261,26 @@
     return `https://pan.baidu.com/disk/main#/index?category=all&path=${encodeURIComponent(path)}`;
   }
 
+  async function confirmDelete(item, event) {
+    if (!event.isTrusted || deleting || scan.controller || scan.root.unfinished) return;
+    if (!window.confirm(`删除这个文件？\n\n${item.path}\n大小：${formatSize(item.bytes)}`)) return;
+    deleting = true;
+    deleteNotice = { text: `正在删除 ${item.path}…`, error: false };
+    draw();
+    try {
+      await deleteFile(item);
+      scan.removeFile(item);
+      deleteNotice = { text: `已删除 ${item.path}，占用统计已更新。`, error: false };
+    } catch (error) {
+      deleteNotice = { text: `删除未确认：${error.message}`, error: true };
+    } finally {
+      deleting = false;
+      draw();
+    }
+  }
+
   function makeRow(item) {
-    const targetFolder = item.folder ? item.path : item.path.slice(0, item.path.lastIndexOf('/')) || '/';
+    const targetFolder = item.folder ? item.path : parentPath(item.path);
     const row = document.createElement('tr');
     const name = row.insertCell();
     const size = row.insertCell();
@@ -273,10 +296,17 @@
     openLink.textContent = item.folder ? '打开目录 ↗' : '打开上级目录 ↗';
     openLink.setAttribute('aria-label', `在新标签页打开网盘目录 ${targetFolder}`);
     name.append(' ', openLink);
+    if (!item.folder) {
+      const deleteButton = makeButton('删除', 'delete', (event) => confirmDelete(item, event));
+      deleteButton.disabled = deleting || Boolean(scan.root.unfinished) || !item.id;
+      deleteButton.title = !item.id ? '网盘未返回文件标识' : scan.root.unfinished ? '扫描完成后可删除' : '';
+      deleteButton.setAttribute('aria-label', `删除文件 ${item.path}`);
+      name.append(' ', deleteButton);
+    }
     if (biggest) {
       const path = document.createElement('div');
       path.className = 'path';
-      path.textContent = item.path.slice(0, item.path.lastIndexOf('/')) || '/';
+      path.textContent = targetFolder;
       name.append(path);
     }
     size.className = 'size';
@@ -304,13 +334,14 @@
     const remaining = scan.root.unfinished;
     const failed = scan.failed.size;
     const progress = `已扫完 ${number.format(scan.scanned)} 个目录 · 待统计 ${number.format(remaining)} 个`;
-    $('path').disabled = running;
-    $('start').disabled = running;
+    $('path').disabled = running || deleting;
+    $('start').disabled = running || deleting;
     $('start').textContent = running ? '扫描中' : '重新扫描';
     $('stop').hidden = !running;
     $('resume').hidden = running || !remaining;
     $('resume').textContent = failed && failed === remaining ? '重试失败目录' : '继续扫描';
-    if (running) setStatus(scan.activePath ? `${progress} · 正在读取 ${scan.activePath}` : progress, false);
+    if (deleteNotice) setStatus(deleteNotice.text, deleteNotice.error);
+    else if (running) setStatus(scan.activePath ? `${progress} · 正在读取 ${scan.activePath}` : progress, false);
     else if (scan.error) setStatus(`${scan.error} ${progress}`, true);
     else if (failed) {
       const first = scan.failed.values().next().value;
