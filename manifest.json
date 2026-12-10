@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "百度网盘空间分析",
+  "version": "1.0.0",
+  "description": "按目录汇总百度网盘文件大小，逐层定位占空间的文件。",
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "background": {
+    "service_worker": "extension/background.js"
+  },
+  "action": {
+    "default_title": "百度网盘空间分析"
+  }
+}
