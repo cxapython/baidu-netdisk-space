@@ -257,6 +257,7 @@
   }
 
   function makeRow(item) {
+    const targetFolder = item.folder ? item.path : item.path.slice(0, item.path.lastIndexOf('/')) || '/';
     const row = document.createElement('tr');
     const name = row.insertCell();
     const size = row.insertCell();
@@ -264,16 +265,14 @@
     const label = item.folder ? makeButton(`${item.name} ›`, 'folder', () => navigate(item)) : document.createTextNode(item.name);
     name.title = item.path;
     name.append(label, ' ', makeButton('复制路径', 'copy', () => copyPath(item.path)));
-    if (item.folder) {
-      const openLink = document.createElement('a');
-      openLink.className = 'rowOpen';
-      openLink.href = diskFolderURL(item.path);
-      openLink.target = '_blank';
-      openLink.rel = 'noopener noreferrer';
-      openLink.textContent = '打开目录 ↗';
-      openLink.setAttribute('aria-label', `在新标签页打开网盘目录 ${item.path}`);
-      name.append(' ', openLink);
-    }
+    const openLink = document.createElement('a');
+    openLink.className = 'rowOpen';
+    openLink.href = diskFolderURL(targetFolder);
+    openLink.target = '_blank';
+    openLink.rel = 'noopener noreferrer';
+    openLink.textContent = item.folder ? '打开目录 ↗' : '打开上级目录 ↗';
+    openLink.setAttribute('aria-label', `在新标签页打开网盘目录 ${targetFolder}`);
+    name.append(' ', openLink);
     if (biggest) {
       const path = document.createElement('div');
       path.className = 'path';
